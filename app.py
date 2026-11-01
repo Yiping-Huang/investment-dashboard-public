@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from html import escape
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -316,6 +316,18 @@ def sidebar(portfolio_pages: list[str]) -> str:
                     st.rerun()
 
     return st.session_state["dashboard_page"]
+
+
+def fetch_complete_table(
+    schema: str, table: str, params: tuple[tuple[str, str], ...], access_token: str,
+) -> list[dict[str, Any]]:
+    """Read every transaction page needed for account funding reconciliation."""
+    rows: list[dict[str, Any]] = []
+    while True:
+        page = fetch_table(schema, table, params + (("limit", "1000"), ("offset", str(len(rows)))), access_token)
+        if not page:
+            return rows
+        rows.extend(page)
 
 
 @st.cache_data(ttl=300)
@@ -638,7 +650,7 @@ def load_accounts(portfolio_schema: str) -> pd.DataFrame:
             (
                 "select",
                 "id,account_name,institution,account_type,currency,current_interest_rate,"
-                "cash_balance,holdings_market_value,current_balance,notes,created_at",
+                "cash_balance,holdings_market_value,current_balance,notes,created_at,is_paper_trading",
             ),
             ("order", "account_name.asc"),
         ),
@@ -855,13 +867,13 @@ def load_holding_transactions_current(portfolio_schema: str) -> pd.DataFrame:
     if not access_token:
         raise RuntimeError("Sign in before reading portfolio data.")
 
-    rows = fetch_table(
+    rows = fetch_complete_table(
         portfolio_schema,
         "transactions",
         (
             (
                 "select",
-                "id,holding_id,transaction_type,quantity,price,fees,cash_amount,"
+                "id,account_id,source_transaction_id,holding_id,transaction_type,quantity,price,fees,cash_amount,"
                 "principal_amount,interest_amount,income_amount",
             ),
             ("order", "transaction_date.desc,id.desc"),
@@ -4324,11 +4336,68 @@ def build_public_live_investment_income_row(
     )
 
 
+def render_net_worth_page(portfolio_schema: str) -> None:
+    try:
+        rows = load_monthly_snapshots(portfolio_schema)
+        accounts = load_accounts(portfolio_schema)
+    except RuntimeError as error:
+        st.error(str(error))
+        return
+    accounts = accounts[~accounts.get("is_paper_trading", pd.Series(False, index=accounts.index)).fillna(False)]
+    today = pd.Timestamp(datetime.now(VANCOUVER_TZ).date())
+    if not rows.empty:
+        rows = rows.copy()
+        rows["month_end"] = pd.to_datetime(rows["month_end_date"])
+        rows = rows[rows["month_end"] < today]
+    live = pd.DataFrame([{"month_end": today, "net_worth": pd.to_numeric(accounts.get("current_balance", pd.Series(dtype=float)), errors="coerce").fillna(0).sum()}])
+    rows = pd.concat([rows, live], ignore_index=True).sort_values("month_end")
+    st.metric("Latest Net Worth", f"{float(live.iloc[0]['net_worth']):,.2f}")
+    st.caption("Net worth = total balance of real accounts, including uninvested cash. Paper accounts are excluded. Amounts use account currencies without FX conversion.")
+    st.altair_chart(alt.Chart(rows).mark_line(point=True).encode(
+        x=alt.X("month_end:T", title=None), y=alt.Y("net_worth:Q", title="Net worth", scale=alt.Scale(zero=False)),
+        tooltip=[alt.Tooltip("month_end:T", title="Date"), alt.Tooltip("net_worth:Q", format=",.2f")],
+    ).properties(height=420), width="stretch")
+
+
+def build_account_income_row(accounts: pd.DataFrame, transactions: pd.DataFrame) -> pd.DataFrame:
+    """Account wealth less external net funding; trades are internal movements."""
+    real = accounts[~accounts.get("is_paper_trading", pd.Series(False, index=accounts.index)).fillna(False)].copy()
+    if real.empty:
+        return pd.DataFrame()
+    tx = transactions.copy()
+    principal = 0.0
+    if not tx.empty:
+        amount = pd.to_numeric(tx["cash_amount"], errors="coerce")
+        quantity = pd.to_numeric(tx["quantity"], errors="coerce")
+        price = pd.to_numeric(tx["price"], errors="coerce")
+        amount = amount.fillna(quantity * price).fillna(price).fillna(quantity)
+        amount = amount.fillna(pd.to_numeric(tx["principal_amount"], errors="coerce").fillna(0) + pd.to_numeric(tx["interest_amount"], errors="coerce").fillna(0))
+        tx["amount"] = amount
+        by_id = tx.set_index("id")
+        children, sources = set(), set()
+        for row in tx.itertuples():
+            source_id = row.source_transaction_id
+            if pd.notna(source_id) and source_id in by_id.index and by_id.loc[source_id, "account_id"] == row.account_id:
+                children.add(row.id)
+                sources.add(source_id)
+        for row in tx[tx["account_id"].isin(real["id"])].itertuples():
+            if row.transaction_type == "deposit" or (row.transaction_type == "transfer_in" and row.id not in children):
+                principal += row.amount
+            elif row.transaction_type == "withdrawal" or (row.transaction_type == "transfer_out" and row.id not in sources):
+                principal -= row.amount
+    today = pd.Timestamp(datetime.now(VANCOUVER_TZ).date())
+    return pd.DataFrame([{
+        "month_end": today, "month_label": f"{today.strftime('%Y-%m-%d')} Live",
+        "net_worth": float(pd.to_numeric(real["current_balance"], errors="coerce").fillna(0).sum()),
+        "principal_value": principal, "is_live": True,
+    }])
+
+
 def render_investment_income_page(portfolio_schema: str) -> None:
     """Read-only investment-income history from monthly snapshots."""
     try:
         snapshots = load_monthly_snapshots(portfolio_schema)
-        holdings = load_holding_current_values(portfolio_schema)
+        accounts = load_accounts(portfolio_schema)
         transactions = load_holding_transactions_current(portfolio_schema)
     except RuntimeError as error:
         st.error(str(error))
@@ -4348,10 +4417,11 @@ def render_investment_income_page(portfolio_schema: str) -> None:
         history["month_label"] = history["month_end"].dt.strftime("%Y %b")
         history["is_live"] = False
 
-    live = build_public_live_investment_income_row(holdings, transactions)
+    live = build_account_income_row(accounts, transactions)
     if not live.empty:
         live["investment_income"] = live["net_worth"] - live["principal_value"]
-        history = history[history["month_end"] < live.iloc[0]["month_end"]].copy()
+        if not history.empty:
+            history = history[history["month_end"] < live.iloc[0]["month_end"]].copy()
         rows = pd.concat([history, live], ignore_index=True)
     else:
         rows = history
@@ -4360,32 +4430,73 @@ def render_investment_income_page(portfolio_schema: str) -> None:
         return
 
     rows = rows.sort_values("month_end").reset_index(drop=True)
+    if "is_live" not in rows:
+        rows["is_live"] = False
     rows["monthly_income_change"] = rows["investment_income"].diff()
-    completed_rows = rows[~rows["is_live"].fillna(False)]
+    # Older snapshot rows may lack this flag, so concat can infer an
+    # object/integer dtype. Normalize it before using `~` as a row mask.
+    is_live = rows["is_live"].astype("boolean").fillna(False)
+    completed_rows = rows.loc[~is_live].copy()
     last_completed = completed_rows.iloc[-1] if not completed_rows.empty else None
     current_row = rows.iloc[-1]
 
-    col1, col2, col3, col4 = st.columns(4)
+    col1, col2, col3 = st.columns(3)
     col1.metric(
-        "Last completed month investment income",
-        "Not available" if last_completed is None else f"{last_completed.investment_income:,.2f}",
+        "All-time investment income",
+        f"{current_row.investment_income:,.2f}",
     )
     col2.metric(
-        "Last month change",
+        "Last month investment income growth",
         "Not available"
         if last_completed is None or pd.isna(last_completed.monthly_income_change)
         else f"{last_completed.monthly_income_change:,.2f}",
     )
-    col3.metric("This month investment income", f"{current_row.investment_income:,.2f}")
-    col4.metric(
-        "This month change",
+    col3.metric(
+        "This month investment income growth",
         "Not available"
         if pd.isna(current_row.monthly_income_change)
         else f"{current_row.monthly_income_change:,.2f}",
     )
 
     palette = chart_palette()
-    chart = (
+    change_rows = rows.dropna(subset=["monthly_income_change"]).copy()
+    st.subheader("Monthly Change vs Prior Month")
+    if change_rows.empty:
+        st.info("At least two months are needed to show a monthly change.")
+    else:
+        change_chart = (
+            alt.Chart(change_rows)
+            .mark_line(color=palette["actual"], point=True, strokeWidth=2.8)
+            .encode(
+                x=alt.X(
+                    "month_label:N",
+                    sort=rows["month_label"].tolist(),
+                    title=None,
+                    axis=alt.Axis(labelAngle=-35),
+                ),
+                y=alt.Y(
+                    "monthly_income_change:Q",
+                    title="Change vs prior month",
+                    scale=alt.Scale(zero=True),
+                ),
+                tooltip=[
+                    alt.Tooltip("month_label:N", title="Month"),
+                    alt.Tooltip(
+                        "monthly_income_change:Q",
+                        title="Change vs prior month",
+                        format=",.2f",
+                    ),
+                    alt.Tooltip(
+                        "investment_income:Q", title="Investment income", format=",.2f"
+                    ),
+                ],
+            )
+            .properties(height=360)
+        )
+        st.altair_chart(change_chart, width="stretch")
+
+    st.subheader("Cumulative Investment Income")
+    income_chart = (
         alt.Chart(rows)
         .mark_line(color=palette["target_growth"], point=True, strokeWidth=2.8)
         .encode(
@@ -4414,10 +4525,10 @@ def render_investment_income_page(portfolio_schema: str) -> None:
         )
         .properties(height=420)
     )
-    st.altair_chart(chart, width="stretch")
+    st.altair_chart(income_chart, width="stretch")
     st.caption(
         "Investment income = snapshot net worth − snapshot net contributed principal. "
-        "The live row uses the same formula with current balances."
+        "All-time income includes the current live balance; the two growth metrics compare income with the preceding month."
     )
 
 
@@ -4466,6 +4577,14 @@ def render_section_subpage(
             return
         st.subheader(f"{section} - Return vs Inflation")
         render_return_vs_inflation_page(price_schema)
+        return
+
+    if section == SECTION_OVERVIEW and subpage == "Net Worth":
+        if portfolio_schema is None:
+            st.info("Portfolio schema is not configured.")
+            return
+        st.subheader(f"{section} - Net Worth")
+        render_net_worth_page(portfolio_schema)
         return
 
     if section == SECTION_OVERVIEW and subpage == "Investment Income":
