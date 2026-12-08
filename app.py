@@ -63,6 +63,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import altair as alt
+from itertools import cycle
+
 import pandas as pd
 import requests
 import streamlit as st
@@ -115,6 +117,7 @@ SECTION_SUBPAGES = {
         "Investment Income",
         "Return vs Inflation",
         "Investment Triangle",
+        "Portfolio Triangles",
         "Portfolio Overview",
     ],
     SECTION_ACCOUNTS_TAX: [
@@ -2229,59 +2232,53 @@ def render_labeled_donut_chart(
 def render_global_portfolio_overview(portfolio_schema: str) -> None:
     try:
         portfolios = load_portfolios(portfolio_schema)
+        allocation_plans = load_asset_allocation_plans(portfolio_schema)
         holding_values = load_holding_current_values(portfolio_schema)
     except RuntimeError as error:
         st.error(str(error))
         return
 
     overview = build_global_portfolio_overview(portfolios, holding_values)
+    overview = calc.add_portfolio_overview_targets(overview, allocation_plans)
     if overview.empty:
         st.info("No active portfolios are available yet.")
         return
 
-    portfolio_allocation = calc.select_global_portfolio_overview_portfolio_allocation_2(overview)
-    st.subheader("Portfolio Allocation")
-    if portfolio_allocation.empty:
-        st.info("No portfolio market values are available yet.")
-    else:
-        donut_colors = [
-            "#60a5fa",
-            "#22c55e",
-            "#f59e0b",
-            "#f87171",
-            "#a78bfa",
-            "#2dd4bf",
-            "#fb7185",
-            "#c084fc",
-        ]
-        total_market_value = calc.calculate_global_portfolio_overview_total_market_value(portfolio_allocation)
+    donut_colors = ["#60a5fa", "#22c55e", "#f59e0b", "#f87171",
+                    "#a78bfa", "#2dd4bf", "#fb7185", "#c084fc"]
+    color_by_name = dict(zip(overview["name"], cycle(donut_colors)))
+    for title, value_field, share_field in [
+        ("Target Value Allocation", "target_value", "target_allocation_pct"),
+        ("Actual Value Allocation", "market_value", "allocation_pct"),
+    ]:
+        st.subheader(title)
+        portfolio_allocation = calc.portfolio_overview_allocation_rows(overview, value_field)
+        if portfolio_allocation.empty:
+            st.info("No target values set yet." if value_field == "target_value" else "No portfolio market values are available yet.")
+            continue
+        total_value = portfolio_allocation["chart_total"].iloc[0]
+        colors = [color_by_name[name] for name in portfolio_allocation["name"]]
         render_labeled_donut_chart(
             values=portfolio_allocation,
             category_field="name",
-            value_field="market_value",
-            label_text=f"{total_market_value:,.0f}",
-            color_range=donut_colors[: calc.item_count(portfolio_allocation)],
+            value_field=value_field,
+            label_text=f"{total_value:,.0f}",
+            color_range=colors,
             tooltip=[
                 alt.Tooltip("name:N", title="Portfolio"),
-                alt.Tooltip("market_value:Q", title="Market value", format=",.2f"),
-                alt.Tooltip("allocation_pct:Q", title="Allocation", format=".2%"),
+                alt.Tooltip(f"{value_field}:Q", title="Value", format=",.2f"),
+                alt.Tooltip(f"{share_field}:Q", title="Allocation", format=".2%"),
             ],
             height=300,
         )
-        chart_legend(
-            list(
-                zip(
-                    portfolio_allocation["name"].tolist(),
-                    donut_colors[: calc.item_count(portfolio_allocation)],
-                )
-            )
-        )
-        st.caption(f"Total portfolio market value: {total_market_value:,.2f}")
+        chart_legend(list(zip(portfolio_allocation["name"].tolist(), colors)))
+        st.caption(f"Total value: {total_value:,.2f}")
 
     st.dataframe(
         overview[
             [
                 "name",
+                "target_value",
                 "market_value",
                 "allocation_pct_display",
                 "horizon_range_label",
@@ -2292,6 +2289,7 @@ def render_global_portfolio_overview(portfolio_schema: str) -> None:
         hide_index=True,
         column_config={
             "name": "Portfolio",
+            "target_value": st.column_config.NumberColumn("Target Value", format="%.2f"),
             "market_value": st.column_config.NumberColumn("Market Value", format="%.2f"),
             "allocation_pct_display": st.column_config.NumberColumn(
                 "Allocation",
@@ -2305,6 +2303,7 @@ def render_global_portfolio_overview(portfolio_schema: str) -> None:
         },
         column_order=[
             "name",
+            "target_value",
             "market_value",
             "allocation_pct_display",
             "horizon_range_label",
@@ -2475,12 +2474,20 @@ def render_tax_advantaged_coverage(accounts: pd.DataFrame) -> None:
         )
 
 
-def render_return_vs_inflation_page(price_schema: str) -> None:
+def render_return_vs_inflation_page(price_schema: str, portfolio_schema: str) -> None:
     try:
         inflation = load_canada_inflation(price_schema)
+        current_holdings = calc.holdings_included_in_total_assets(
+            load_holding_current_values(portfolio_schema), load_portfolios(portfolio_schema)
+        )
     except RuntimeError as error:
         st.error(str(error))
         return
+
+    st.metric("Current weighted expected return rate", calc.format_optional_percent_value(
+        calc.current_expected_return_rate(current_holdings)
+    ))
+    st.caption("Expected annual rate from current active holdings; this is not realized investment performance.")
 
     st.subheader("Canada Inflation")
     st.caption(
@@ -2853,6 +2860,38 @@ def render_holdings_expected_return_rate(holding_values: pd.DataFrame) -> None:
         },
         column_order=["holding_label", "expected_return_rate"],
     )
+
+
+def render_portfolio_triangles_overview(portfolio_schema: str) -> None:
+    try:
+        portfolios = load_portfolios(portfolio_schema)
+        holdings = load_holding_current_values(portfolio_schema)
+        targets = load_portfolio_preference_targets(portfolio_schema)
+    except RuntimeError as error:
+        st.error(str(error))
+        return
+
+    if portfolios.empty:
+        st.info("No portfolios available for planning yet.")
+        return
+    st.caption("Compare current scores and saved targets for each portfolio, including plans that are not funded yet.")
+    cards = calc.portfolio_triangle_comparison_data(portfolios, holdings, targets)
+    columns = cycle(st.columns(2))
+    for card in cards:
+        with next(columns):
+            with st.container(border=True):
+                st.subheader(card["name"])
+                components.html(
+                    calc.svg_triangle_radar(card["current_scores"], card["target_scores"]),
+                    height=430,
+                    scrolling=False,
+                )
+                if not card["has_holdings"]:
+                    st.info("No funded holdings yet. Showing saved targets for planning.")
+                elif card["current_scores"].empty:
+                    st.info("Holdings are not scored yet. Showing saved targets for planning.")
+                if card["target_scores"].empty:
+                    st.caption("Targets not set. Configure Portfolio Planning > Portfolio Preference Targets.")
 
 
 def render_global_investment_triangle(portfolio_schema: str) -> None:
@@ -3456,6 +3495,14 @@ def render_section_subpage(
         render_market_research_page(price_schema)
         return
 
+    if section == SECTION_OVERVIEW and subpage == "Portfolio Triangles":
+        if portfolio_schema is None:
+            st.info("Portfolio schema is not configured.")
+            return
+        st.subheader(f"{section} - Portfolio Triangles")
+        render_portfolio_triangles_overview(portfolio_schema)
+        return
+
     if section == SECTION_OVERVIEW and subpage == "Investment Triangle":
         if portfolio_schema is None:
             st.info("Portfolio schema is not configured.")
@@ -3469,7 +3516,10 @@ def render_section_subpage(
             st.info("Price schema is not configured.")
             return
         st.subheader(f"{section} - Return vs Inflation")
-        render_return_vs_inflation_page(price_schema)
+        if portfolio_schema is None:
+            st.info("Portfolio schema is not configured.")
+            return
+        render_return_vs_inflation_page(price_schema, portfolio_schema)
         return
 
     if section == SECTION_OVERVIEW and subpage == "Net Worth":
@@ -3909,12 +3959,50 @@ def render_portfolio_holding_allocation(
     )
 
 
+def render_portfolio_triangle_planning_state(
+    preference_targets: pd.DataFrame,
+    allocation_plans: pd.DataFrame,
+    *,
+    has_holdings: bool = False,
+    current_value: float | None = None,
+) -> None:
+    target_row = preference_targets.iloc[0] if not preference_targets.empty else None
+    target_scores = calc.investment_triangle_target_scores(target_row)
+    allocation_row = allocation_plans.iloc[0] if not allocation_plans.empty else None
+    target_value = calc.calculate_portfolio_investment_triangle_target_value(
+        calc.ASSET_PLAN_COLUMNS, allocation_row
+    )
+    current_cols = st.columns(4)
+    current_cols[0].metric("Current portfolio value", f"{current_value:,.2f}" if current_value is not None else "No holdings yet")
+    for col, label in zip(current_cols[1:], ["Weighted risk", "Weighted liquidity", "Weighted return"]):
+        col.metric(label, "Not scored yet" if has_holdings else "No holdings yet")
+    target_cols = st.columns(4)
+    target_cols[0].metric("Target portfolio value", f"{target_value:,.2f}" if allocation_row is not None else "Not set")
+    for col, axis in zip(target_cols[1:], ["Risk", "Liquidity", "Return"]):
+        score = calc.select_portfolio_investment_triangle_axis_score(axis, target_scores)
+        col.metric(f"Target {axis.lower()}", f"{float(score.iloc[0]):.1f}" if not score.empty else "Not set")
+    components.html(
+        calc.svg_triangle_radar(pd.DataFrame(columns=["axis", "score"]), target_scores),
+        height=430,
+        scrolling=False,
+    )
+    if target_scores.empty:
+        st.info("No targets set yet. Set risk, liquidity, and return targets in Portfolio Planning > Portfolio Preference Targets.")
+    else:
+        st.caption("Target planning preview. Current scores will appear once funded holdings have scores.")
+    st.info("Holdings are not scored yet." if has_holdings else "No funded holdings yet. You can set and preview your portfolio targets before adding money.")
+    for label in ["Return", "Liquidity", "Risk"]:
+        st.subheader(f"{label} Allocation")
+        st.info("Not scored yet." if has_holdings else "No holdings yet.")
+
+
 def render_portfolio_investment_triangle(
     portfolio: pd.Series,
     portfolio_schema: str,
 ) -> None:
     try:
         holding_values = load_holding_current_values(portfolio_schema)
+        allocation_plans = load_asset_allocation_plans(portfolio_schema, portfolio_id=int(portfolio["id"]))
         preference_targets = load_portfolio_preference_targets(
             portfolio_schema,
             portfolio_id=int(portfolio["id"]),
@@ -3923,20 +4011,29 @@ def render_portfolio_investment_triangle(
         st.error(str(error))
         return
 
-    portfolio_holdings = calc.select_load_active_portfolio_holdings_with_allocation_portfolio_holdings(holding_values, portfolio)
+    portfolio_holdings = (
+        calc.select_load_active_portfolio_holdings_with_allocation_portfolio_holdings(holding_values, portfolio)
+        if not holding_values.empty else holding_values
+    )
     if portfolio_holdings.empty:
-        st.info("No active holdings found for this portfolio.")
+        render_portfolio_triangle_planning_state(preference_targets, allocation_plans)
         return
 
     portfolio_holdings = add_allocation_value(portfolio_holdings)
     portfolio_holdings = calc.select_portfolio_asset_type_allocation_portfolio_holdings(portfolio_holdings)
+    if portfolio_holdings.empty:
+        render_portfolio_triangle_planning_state(preference_targets, allocation_plans)
+        return
     scored = portfolio_holdings[
         portfolio_holdings[["risk_score", "liquidity_score", "return_score"]]
         .notna()
         .any(axis=1)
     ].copy()
     if scored.empty:
-        st.info("No holdings have investment-triangle scores yet.")
+        render_portfolio_triangle_planning_state(
+            preference_targets, allocation_plans, has_holdings=True,
+            current_value=calc.calculate_portfolio_investment_triangle_total_value(portfolio_holdings),
+        )
         return
 
     total_value = calc.calculate_portfolio_investment_triangle_total_value(portfolio_holdings)
@@ -3978,7 +4075,7 @@ def render_portfolio_investment_triangle(
         calc.select_portfolio_investment_triangle_value_3(weighted_scores),
     )
     components.html(
-        svg_triangle_radar(weighted_scores, target_scores if not target_scores.empty else None),
+        calc.svg_triangle_radar(weighted_scores, target_scores if not target_scores.empty else None),
         height=430,
         scrolling=False,
     )
@@ -4179,7 +4276,18 @@ def render_portfolio_placeholder_page(
 
             if subpage == PORTFOLIO_TAB_RETURN_VS_INFLATION:
                 st.subheader(f"{portfolio_page} - {subpage}")
-                st.info("Portfolio return-vs-inflation sync is not exported yet.")
+                try:
+                    current_holdings = calc.select_portfolio_return_vs_inflation_portfolio_holdings(
+                        load_holding_current_values(portfolio_schema), portfolio
+                    )
+                except RuntimeError as error:
+                    st.error(str(error))
+                    continue
+                st.metric("Current weighted expected return rate", calc.format_optional_percent_value(
+                    calc.current_expected_return_rate(current_holdings)
+                ))
+                st.caption("Expected annual rate from current active holdings; this is not realized investment performance.")
+                st.info("Historical portfolio return-vs-inflation chart is not exported yet.")
                 continue
 
             if subpage == PORTFOLIO_TAB_ASSET_ALLOCATION:

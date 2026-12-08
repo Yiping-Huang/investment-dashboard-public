@@ -751,6 +751,7 @@ def svg_triangle_radar(
     weighted_scores: pd.DataFrame,
     target_scores: pd.DataFrame | None = None,
 ) -> str:
+    """Render current and/or preset target scores; absent current data draws no current series."""
     axis_order = ["Risk", "Liquidity", "Return"]
     values = {
         row["axis"]: float(row["score"])
@@ -823,6 +824,8 @@ def svg_triangle_radar(
 
     value_badges = []
     for axis in axis_order:
+        if axis not in values:
+            continue
         vx, vy = point(axis, max(0.0, min(10.0, values.get(axis, 0.0))) / 10.0)
         value_badges.append(
             f'<circle class="triangle-point" cx="{vx:.1f}" cy="{vy:.1f}" r="4.5" />'
@@ -893,7 +896,7 @@ def svg_triangle_radar(
         <rect class="triangle-bg" x="0" y="0" width="{width}" height="{height}" rx="14" ry="14" />
         {' '.join(f'<polygon class="triangle-grid" points="{poly}" />' for poly in grid_polygons)}
         {''.join(axis_lines)}
-        <polygon class="triangle-shape" points="{data_polygon}" />
+        {f'<polygon class="triangle-shape" points="{data_polygon}" />' if values else ''}
         {f'<polygon class="triangle-target-shape" points="{target_polygon}" />' if target_polygon else ''}
         {''.join(value_badges)}
         {''.join(
@@ -903,8 +906,7 @@ def svg_triangle_radar(
         ) if target_values else ''}
         {''.join(axis_labels)}
         {''.join(tick_labels)}
-        <rect x="18" y="16" width="10" height="10" rx="2" class="triangle-legend-current" />
-        <text x="34" y="25" font-size="12" class="triangle-legend-text">Current</text>
+        {'<rect x="18" y="16" width="10" height="10" rx="2" class="triangle-legend-current" /><text x="34" y="25" font-size="12" class="triangle-legend-text">Current</text>' if values else ''}
         {f'<rect x="92" y="16" width="10" height="10" rx="2" class="triangle-legend-target" /><text x="108" y="25" font-size="12" class="triangle-legend-text">Target</text>' if target_values else ''}
       </svg>
     </div>
@@ -1247,6 +1249,38 @@ def portfolio_horizon_bucket(midpoint_years: Any) -> str:
     return "Long term"
 
 
+def add_portfolio_overview_targets(
+    overview: pd.DataFrame, allocation_plans: pd.DataFrame,
+) -> pd.DataFrame:
+    """Attach allocation-plan totals and their shares to existing overview rows.
+
+    Target value sums the stored asset amounts per portfolio, independent of
+    holdings. Missing plans remain null; explicit zero plans remain zero.
+    Target share uses positive target values in the supplied overview only,
+    preserving its portfolio eligibility and order. Amounts are not FX converted.
+    """
+    result = overview.copy()
+    if result.empty:
+        return result
+    totals = pd.Series(dtype=float)
+    if not allocation_plans.empty:
+        amounts = allocation_plans.reindex(columns=ASSET_PLAN_COLUMNS).apply(pd.to_numeric, errors="coerce")
+        totals = amounts.sum(axis=1, min_count=1)
+        totals.index = pd.to_numeric(allocation_plans["portfolio_id"], errors="coerce")
+    result["target_value"] = pd.to_numeric(result["id"], errors="coerce").map(totals)
+    positive = result["target_value"].clip(lower=0).fillna(0)
+    total = float(positive.sum())
+    result["target_allocation_pct"] = positive / total if total > 0 else 0.0
+    return result
+
+
+def portfolio_overview_allocation_rows(overview: pd.DataFrame, value_column: str) -> pd.DataFrame:
+    """Return positive chart slices and their total for target or actual values."""
+    rows = overview[overview[value_column] > 0].copy()
+    rows["chart_total"] = float(rows[value_column].sum())
+    return rows
+
+
 def build_global_portfolio_overview(
     portfolios: pd.DataFrame,
     holding_values: pd.DataFrame,
@@ -1318,6 +1352,53 @@ def build_global_portfolio_overview(
         overview,
         ["display_order", "name", "market_value"],
     ).reset_index(drop=True)
+
+
+def holdings_included_in_total_assets(
+    holdings: pd.DataFrame, portfolios: pd.DataFrame,
+) -> pd.DataFrame:
+    """Select holdings belonging to real portfolios, including inactive portfolios."""
+    if holdings.empty:
+        return holdings.copy()
+    if portfolios.empty or "id" not in portfolios or "portfolio_id" not in holdings:
+        return holdings.iloc[0:0].copy()
+    included_ids = calculate_holdings_included_in_total_assets_included_portfolio_ids(portfolios)
+    portfolio_ids = calculate_holdings_included_in_total_assets_portfolio_ids(holdings)
+    return select_holdings_included_in_total_assets_value(holdings, included_ids, portfolio_ids)
+
+
+def current_expected_return_rate(holdings: pd.DataFrame) -> float | None:
+    """Value-weight today's active holdings, returning percentage points.
+
+    Simple redeemable GICs use outstanding principal (no accrued interest);
+    other holdings use current value. Exclude closed, inactive, archived,
+    non-positive values and non-finite/missing rates. A genuine zero rate
+    remains in the denominator. Callers select portfolio/paper-account scope.
+    This is an expected annual rate, not realized or annualized performance.
+    """
+    frame = active_detail_rows(holdings)
+    if frame.empty or "expected_return_rate" not in frame:
+        return None
+    if "closed_on" in frame:
+        closed = pd.to_datetime(frame["closed_on"], errors="coerce")
+        frame = frame[closed.isna() | (closed > pd.Timestamp(current_local_datetime().date()))].copy()
+    rates = pd.to_numeric(frame["expected_return_rate"], errors="coerce")
+    missing_values = pd.Series(index=frame.index, dtype=float)
+    weights = pd.to_numeric(frame.get("current_value", missing_values), errors="coerce")
+    asset_types = frame.get("asset_type", pd.Series("", index=frame.index))
+    interest_types = frame.get("interest_rate_type", pd.Series("simple", index=frame.index))
+    simple_gic = asset_types.eq("redeemable_gic") & interest_types.fillna("simple").eq("simple")
+    principal = frame.get(
+        "principal_value", frame.get("principal_amount", frame.get("book_value", missing_values))
+    )
+    weights = weights.where(~simple_gic, pd.to_numeric(principal, errors="coerce"))
+    valid = (
+        rates.map(lambda value: pd.notna(value) and math.isfinite(value))
+        & weights.map(lambda value: pd.notna(value) and math.isfinite(value) and value > 0)
+    )
+    if not valid.any():
+        return None
+    return float((rates[valid] * weights[valid]).sum() / weights[valid].sum())
 
 
 def build_return_vs_inflation_rows(
@@ -2622,6 +2703,51 @@ def investment_triangle_weighted_scores(holdings: pd.DataFrame) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows)
+
+
+def portfolio_triangle_comparison_data(
+    portfolios: pd.DataFrame,
+    holdings: pd.DataFrame,
+    preference_targets: pd.DataFrame,
+) -> list[dict[str, Any]]:
+    """Prepare one independent radar per supplied portfolio, including unfunded plans.
+
+    Callers supply visible portfolios. Keep their order and paper portfolios;
+    this is a comparison, not a global financial aggregate. Current scores use
+    active, unarchived holdings with positive allocation values and existing
+    per-axis value weighting. Missing-score axes are omitted, not scored zero.
+    Targets are saved portfolio preference scores, independent of funding.
+    """
+    cards = []
+    for _, portfolio in portfolios.iterrows():
+        current = pd.DataFrame(columns=["axis", "score"])
+        scoped = pd.DataFrame()
+        if not holdings.empty:
+            scoped = select_load_active_portfolio_holdings_with_allocation_portfolio_holdings(
+                holdings, portfolio
+            )
+        if not scoped.empty:
+            scoped = add_allocation_value(scoped)
+            scoped = scoped[scoped["allocation_value"] > 0].copy()
+        if not scoped.empty:
+            for column in ["risk_score", "liquidity_score", "return_score"]:
+                scoped[column] = pd.to_numeric(
+                    scoped.get(column, pd.Series(index=scoped.index, dtype=float)), errors="coerce"
+                )
+            current = investment_triangle_weighted_scores(scoped)
+            current = current[current["coverage_weight"] > 0].copy()
+        targets = pd.DataFrame()
+        if not preference_targets.empty:
+            targets = preference_targets[
+                pd.to_numeric(preference_targets["portfolio_id"], errors="coerce") == int(portfolio["id"])
+            ]
+        cards.append({
+            "name": str(portfolio["name"]),
+            "current_scores": current,
+            "target_scores": investment_triangle_target_scores(targets.iloc[0] if not targets.empty else None),
+            "has_holdings": not scoped.empty,
+        })
+    return cards
 
 
 def investment_triangle_target_scores(target_row: pd.Series | None) -> pd.DataFrame:
